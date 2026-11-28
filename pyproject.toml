@@ -8,7 +8,7 @@ description = "A lightweight execution guard for running LLM-generated Python in
 
 dynamic = ["version"]
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 authors = [{ name = "Answer.AI" }]
 classifiers = [ "Programming Language :: Python :: 3", "Programming Language :: Python :: 3 :: Only", ]
@@ -21,6 +21,7 @@ dev = [ "pytest", "orjson", "numpy", "nbformat", "regex", "exhash>=0.4.15", "cyt
 [project.urls]
 Homepage = "https://github.com/AnswerDotAI/fastaudit"
 
+Documentation = "https://AnswerDotAI.github.io/fastaudit/"
 [project.entry-points.fastaudit_safe_native]
 _regex = "_regex"
 numpy = "numpy"
