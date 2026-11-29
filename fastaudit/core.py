@@ -1,3 +1,19 @@
+"""Guard LLM-generated Python with scoped audit hooks, `sys.monitoring` call monitoring, and trusted-call tracking.
+
+`mk_audit` installs a process-wide Python audit hook and optional `sys.monitoring` call monitor that enforce a filesystem and process policy while its context manager is active. The returned context manager exposes `.set_data(d)` and `.add_imports(*mods)` to update host policy data and allowed import prefixes.
+
+```python
+audit_perms = mk_audit(['/tmp', '/workspace'])
+with audit_perms():
+    open('/tmp/out.txt', 'w').write('ok')
+```
+
+Blocked filesystem, environment, or native calls raise `PermissionError`. Passing `on_call` with `monitor_calls=False`, requesting call monitoring on Python older than 3.12, or conflicting on `tool_id` raises `RuntimeError`.
+"""
+# - order: 1
+# - title: Audit guards and call tracking
+
+__all__ = ['mk_audit', 'audit_state', 'CallTracker', 'TrackedCall', 'track_call', 'active_calls']
 import asyncio, functools, inspect, os, sys, threading, types
 from fastcore.utils import *
 from collections import namedtuple
@@ -28,15 +44,54 @@ _env_deny = {'PATH', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_INSERT_LIBRAR
 _env_deny_prefix = ('PYTHON','PIP_','UV_')
 
 _AuditCfg = namedtuple('AuditCfg', 'oks before_deny on_call data monitor_calls import_allow')
-TrackedCall = namedtuple('TrackedCall', 'fn args kwargs module qualname name')
 _state_attr = '_fastaudit_state'
+
+
+"""## Audit guards
+
+Configure allowed write roots, policy callbacks, and native import allowlists, or inspect the active guard state.
+"""
+
+
+def mk_audit(
+    oks: list | tuple | None, # Allowed write root paths (`'.'` resolves dynamically to cwd; `None` allows all paths)
+    before_deny=None,         # Optional `(event, args, frame, msg, data, calls) -> bool` callback; return truthy to allow
+    on_call=None,             # Optional `(caller, callee, fn, code, off, data, calls)` monitor hook; return `False` to allow or `sys.monitoring.DISABLE`
+    data=None,                # Arbitrary host policy data forwarded to `before_deny` and `on_call`
+    tool_id: int = 3,         # `sys.monitoring` tool ID (0–5) used when `monitor_calls=True`
+    monitor_calls: bool = True, # Enable Python 3.12+ `sys.monitoring` native C-call auditing
+    allow_imports=(),         # Extra module prefixes allowed to run unrestricted during import initialization
+):                            # Reusable context manager with `.set_data(d)` and `.add_imports(*mods)` helpers
+    "Create a scoped audit-hook context manager enforcing `oks` write roots and optional native call monitoring."
+    return _get_mk_audit()(oks, before_deny, on_call, data, tool_id, monitor_calls, allow_imports)
+
+
+def audit_state() -> dict: # Dict with `safe_native`, `monitoring`, `tool_id`, `active`, `monitor_on`, `monitor_calls`, `import_allow`
+    "Return the current process-wide `fastaudit` configuration and active guard status."
+    return _get_mk_audit().audit_state()
+
+
+"""## Tracking trusted calls
+
+Host tools running inside an audited block use `track_call` (for coroutines) or `CallTracker.track` (as a context manager) to record active trusted calls in a `ContextVar`, so policy callbacks can inspect `active_calls()`.
+"""
+
+
+TrackedCall = namedtuple('TrackedCall', 'fn args kwargs module qualname name')
+TrackedCall.__doc__ = "Metadata tuple `(fn, args, kwargs, module, qualname, name)` for one active trusted call."
 
 
 class _ActiveCall:
     def __init__(self, call): self.call,self.active = call,True
 
+
 class CallTracker:
-    def __init__(self, name='fastaudit_active_calls'): self.ctx = ContextVar(name, default=())
+    "Track active trusted calls in a `ContextVar` for inspection inside audit callbacks."
+    def __init__(
+        self,
+        name: str = 'fastaudit_active_calls', # `ContextVar` name storing the stack of active calls
+    ):
+        self.ctx = ContextVar(name, default=())
 
     def _call(self, fn, args=(), kwargs=None):
         if args is None: args = ()
@@ -47,7 +102,13 @@ class CallTracker:
         return TrackedCall(fn, tuple(args), dict(kwargs), module, qualname, name)
 
     @contextmanager
-    def track(self, fn, args=(), kwargs=None):
+    def track(
+        self,
+        fn,             # Trusted callable being entered
+        args: tuple = (), # Positional arguments recorded on the `TrackedCall`
+        kwargs: dict | None = None, # Keyword arguments recorded on the `TrackedCall`
+    ):                  # Yields the recorded `TrackedCall`
+        "Context manager pushing `fn` onto the active trusted-call stack while its body runs."
         o = _ActiveCall(self._call(fn, args, kwargs))
         tok = self.ctx.set(self.ctx.get()+(o,))
         try: yield o.call
@@ -55,9 +116,15 @@ class CallTracker:
             o.active = False
             self.ctx.reset(tok)
 
-    def active(self): return tuple(o.call for o in self.ctx.get() if o.active)
+    def active(self) -> tuple[TrackedCall, ...]: # Currently active `TrackedCall` entries in outer-to-inner order
+        "Return the tuple of currently active trusted calls in this context."
+        return tuple(o.call for o in self.ctx.get() if o.active)
 
-    def wrap(self, fn):
+    def wrap(
+        self,
+        fn, # Async coroutine function to wrap (non-coroutines and already-wrapped functions return unchanged)
+    ):      # Wrapped coroutine function recording each call via `track`
+        "Decorator wrapping an async function so each invocation is recorded by `track`."
         if getattr(fn, '_fastaudit_orig', None) is not None or not inspect.iscoroutinefunction(fn): return fn
         @wraps(fn)
         async def _fn(*args, **kwargs):
@@ -67,9 +134,25 @@ class CallTracker:
 
 
 _default_call_tracker = CallTracker()
-track_call = _default_call_tracker.wrap
-active_calls = _default_call_tracker.active
+def track_call(
+    fn, # Async coroutine function to wrap (non-coroutines and already-wrapped functions return unchanged)
+):      # Wrapped coroutine function recording each call via the default `CallTracker`
+    "Wrap an async function so each call is recorded in `active_calls()` while it runs."
+    return _default_call_tracker.wrap(fn)
 
+
+def active_calls() -> tuple[TrackedCall, ...]: # Currently active `TrackedCall` entries in outer-to-inner order
+    """Return the tuple of currently active trusted calls recorded by `track_call`.
+
+    ```{python}
+    @track_call
+    async def fetch_doc(url): return active_calls()
+
+    calls = await fetch_doc('https://example.com')
+    assert len(calls) == 1 and calls[0].qualname.endswith('fetch_doc')
+    ```
+    """
+    return _default_call_tracker.active()
 
 def _new_state():
     ctx = ContextVar('fastaudit_cfg', default=None)
@@ -361,8 +444,3 @@ def _get_mk_audit():
         mk_audit_ = _new_state()
         setattr(sys, _state_attr, mk_audit_)
     return mk_audit_
-
-def mk_audit(oks, before_deny=None, on_call=None, data=None, tool_id=3, monitor_calls=True, allow_imports=()):
-    return _get_mk_audit()(oks, before_deny, on_call, data, tool_id, monitor_calls, allow_imports)
-
-def audit_state(): return _get_mk_audit().audit_state()
