@@ -40,7 +40,7 @@ bottleneck = "bottleneck"
 [project.entry-points.fastaudit_monitor_hook]
 lxml = "fastaudit.hooks:lxml_monitor"
 
-[project.entry-points.nbdev]
+[project.entry-points.fastship]
 fastaudit = "fastaudit._modidx:d"
 [tool.setuptools.dynamic]
 version = { attr = "fastaudit.__version__" }
