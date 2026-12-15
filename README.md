@@ -8,7 +8,7 @@ The first `mk_audit()` call installs one process-wide Python audit hook. Each ca
 
 On Python 3.12 and newer, `sys.monitoring` also raises audit events for non-stdlib native calls. Native modules can declare safe calls through `fastaudit_safe_native` entry points. Packaged monitor hooks can also handle native calls.
 
-`fastaudit` requires Python 3.10 or newer. Native call monitoring requires Python 3.12 or newer and is enabled by default. Pass `monitor_calls=False` to use audit-hook-only mode on Python 3.10/3.11 or to avoid monitoring overhead.
+`fastaudit` requires Python 3.12 or newer. Native call monitoring is enabled by default; pass `monitor_calls=False` to use audit-hook-only mode or to avoid monitoring overhead.
 
 ## Why this exists
 
