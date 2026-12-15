@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.2.11
+
+### New Features
+
+- Require Python 3.12 or newer ([#29](https://github.com/AnswerDotAI/fastaudit/pull/29)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.10
 
 ### New Features
