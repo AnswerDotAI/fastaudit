@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from functools import wraps
 from importlib.metadata import entry_points
 
-_audit_1st = {'os.chmod', 'os.chown', 'os.chflags', 'os.mkdir', 'os.remove', 'os.removexattr', 'os.rmdir', 'os.setxattr',
+_audit_1st = {'os.chdir', 'os.truncate', 'os.chmod', 'os.chown', 'os.chflags', 'os.mkdir', 'os.remove', 'os.removexattr', 'os.rmdir', 'os.setxattr',
     'shutil.chown', 'shutil.make_archive', 'shutil.rmtree', 'sqlite3.connect', 'tempfile.mkdtemp', 'tempfile.mkstemp'}
 _audit_dst = {'shutil.copyfile', 'shutil.copymode', 'shutil.copystat', 'shutil.copytree', 'sqlite3.load_extension'}
 _audit_both = {'os.link', 'os.rename', 'os.symlink', 'shutil.move', 'shutil.unpack_archive'}
@@ -43,7 +43,7 @@ _env_deny = {'PATH', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_INSERT_LIBRAR
     'LOGNAME', 'SHELL', 'TMPDIR', 'TEMP', 'TMP'}
 _env_deny_prefix = ('PYTHON','PIP_','UV_')
 
-_AuditCfg = namedtuple('AuditCfg', 'oks before_deny on_call data monitor_calls import_allow')
+_AuditCfg = namedtuple('AuditCfg', 'oks checks monitors data monitor_calls import_allow')
 _state_attr = '_fastaudit_state'
 
 
@@ -63,7 +63,9 @@ def mk_audit(
     allow_imports=(),         # Extra module prefixes allowed to run unrestricted during import initialization
 ):                            # Reusable context manager with `.set_data(d)` and `.add_imports(*mods)` helpers
     "Create a scoped audit-hook context manager enforcing `oks` write roots and optional native call monitoring."
-    return _get_mk_audit()(oks, before_deny, on_call, data, tool_id, monitor_calls, allow_imports)
+    checks = (before_deny,) if before_deny else ()
+    monitors = (on_call,) if on_call else ()
+    return _get_mk_audit()(_AuditCfg(oks, checks, monitors, data, monitor_calls, allow_imports), tool_id)
 
 
 def audit_state() -> dict: # Dict with `safe_native`, `monitoring`, `tool_id`, `active`, `monitor_on`, `monitor_calls`, `import_allow`
@@ -82,7 +84,14 @@ TrackedCall.__doc__ = "Metadata tuple `(fn, args, kwargs, module, qualname, name
 
 
 class _ActiveCall:
-    def __init__(self, call): self.call,self.active = call,True
+    def __init__(self, fn, args, kwargs):
+        if args is None: args = ()
+        if kwargs is None: kwargs = {}
+        module = getattr(fn, '__module__', None)
+        qualname = getattr(fn, '__qualname__', getattr(fn, '__name__', None))
+        name = f'{module}.{qualname}' if module and qualname else qualname
+        self.call = TrackedCall(fn, tuple(args), dict(kwargs), module, qualname, name)
+        self.active = True
 
 
 class CallTracker:
@@ -93,13 +102,6 @@ class CallTracker:
     ):
         self.ctx = ContextVar(name, default=())
 
-    def _call(self, fn, args=(), kwargs=None):
-        if args is None: args = ()
-        if kwargs is None: kwargs = {}
-        module = getattr(fn, '__module__', None)
-        qualname = getattr(fn, '__qualname__', getattr(fn, '__name__', None))
-        name = f'{module}.{qualname}' if module and qualname else qualname
-        return TrackedCall(fn, tuple(args), dict(kwargs), module, qualname, name)
 
     @contextmanager
     def track(
@@ -109,7 +111,7 @@ class CallTracker:
         kwargs: dict | None = None, # Keyword arguments recorded on the `TrackedCall`
     ):                  # Yields the recorded `TrackedCall`
         "Context manager pushing `fn` onto the active trusted-call stack while its body runs."
-        o = _ActiveCall(self._call(fn, args, kwargs))
+        o = _ActiveCall(fn, args, kwargs)
         tok = self.ctx.set(self.ctx.get()+(o,))
         try: yield o.call
         finally:
@@ -157,22 +159,24 @@ def active_calls() -> tuple[TrackedCall, ...]: # Currently active `TrackedCall` 
 def _new_state():
     ctx = ContextVar('fastaudit_cfg', default=None)
     write_flags = os.O_WRONLY|os.O_RDWR|os.O_CREAT|os.O_TRUNC|os.O_APPEND
+    write_modes = frozenset('wax+')
+    env_names,env_prefixes = frozenset(_env_deny),_env_deny_prefix
     audit_1st,audit_dst,audit_both = map(frozenset, (_audit_1st,_audit_dst,_audit_both))
     audit_allow = frozenset(o for o in _audit_allow if not o.endswith('.'))
     audit_allow_prefix = tuple(o for o in _audit_allow if o.endswith('.'))
-    audit_check = audit_1st|audit_dst|audit_both|{'open','os.chdir','os.truncate','object.__setattr__'}
     octx = ContextVar('fastaudit_origin', default=None)
     realpath,dirname,fsdecode,sep,getframe = os.path.realpath,os.path.dirname,os.fsdecode,os.sep,sys._getframe
     get_ident,cur_thread = threading.get_ident,threading.current_thread
     mon,audit,stdlib = getattr(sys, 'monitoring', None),sys.audit,frozenset(sys.stdlib_module_names)
-    def clean_mods(ms):
-        if isinstance(ms, str): ms = (ms,)
-        return tuple(m.strip() for m in ms if m and m.strip())
-    def add_mods(a, b): return tuple(sorted(set(a)|set(clean_mods(b))))
-    safe_native = tuple(sorted(set(clean_mods(ep.value for ep in entry_points(group='fastaudit_safe_native')))))
-    import_allow = tuple(sorted(set(clean_mods(ep.value for ep in entry_points(group='fastaudit_import_allow')))))
-    monitor_hooks = tuple(ep.load() for ep in entry_points(group='fastaudit_monitor_hook')) if mon else ()
-    audit_hooks = tuple(ep.load() for ep in entry_points(group='fastaudit_audit_hook'))
+    def add_mods(mods, extra):
+        if isinstance(extra, str): extra = (extra,)
+        return tuple(sorted(set(mods).union(m.strip() for m in extra if m and m.strip())))
+
+    eps = entry_points()
+    safe_native = add_mods((), (e.value for e in eps.select(group='fastaudit_safe_native')))
+    import_allow = add_mods((), (e.value for e in eps.select(group='fastaudit_import_allow')))
+    monitor_hooks = tuple(e.load() for e in eps.select(group='fastaudit_monitor_hook')) if mon else ()
+    audit_hooks = tuple(e.load() for e in eps.select(group='fastaudit_audit_hook'))
     get_active_calls = active_calls
     state = {'tool_id':None, 'on':0}
     mlock = threading.Lock()
@@ -188,25 +192,11 @@ def _new_state():
             if m is not None and not isinstance(m, types.FunctionType): return getattr(cls, '__module__', None)
 
     def func_mod(fn):
-        fn = unwrap_call(fn)
-        mod = getattr(fn, '__module__', None)
-        cls = getattr(fn, '__objclass__', None)
-        if not mod and cls is not None: mod = getattr(cls, '__module__', None)
-        s = getattr(fn, '__self__', None)
-        if not mod and s is not None: mod = owner_mod(fn, s) or getattr(type(s), '__module__', None)
-        return mod
-
-    def func_name(fn, mod=None):
-        fn = unwrap_call(fn)
-        if mod is None: mod = func_mod(fn)
-        nm = getattr(fn, '__qualname__', getattr(fn, '__name__', None))
-        return f'{mod}.{nm}' if mod and nm else None
-
-    def is_stdlib_mod(mod): return bool(mod) and mod.split('.', 1)[0] in stdlib
+        if mod := getattr(fn, '__module__', None): return mod
+        if mod := getattr(getattr(fn, '__objclass__', None), '__module__', None): return mod
+        if (obj := getattr(fn, '__self__', None)) is not None: return owner_mod(fn, obj) or getattr(type(obj), '__module__', None)
 
     def module_allowed(mod, allowed): return bool(mod) and any(mod==p or mod.startswith(p+'.') for p in allowed)
-
-    def is_safe_native_mod(mod): return module_allowed(mod, safe_native)
 
     def unwrap_call(fn):
         while True:
@@ -219,17 +209,18 @@ def _new_state():
                 fn = d['__wrapped__']
 
     def callee_is_python(fn):
-        fn = unwrap_call(fn)
         if isinstance(fn, (types.FunctionType, types.MethodType)): return True
         # Extension types are native constructors even though isinstance(cls, type).
         if isinstance(fn, type): return '__module__' in getattr(fn, '__dict__', {})
         return hasattr(getattr(type(fn), '__call__', None), '__code__')
 
-    def external_frame():
-        f = getframe()
+    def frames():
+        f = getframe(1)
         while f:
-            if not frame_name(f).startswith('fastaudit.'): return f
+            yield f
             f = f.f_back
+
+    def external_frame(): return next((f for f in frames() if not frame_name(f).startswith('fastaudit.')), None)
 
     def spec_initializing(spec):
         try: return object.__getattribute__(spec, '__dict__').get('_initializing', False)
@@ -237,41 +228,24 @@ def _new_state():
 
     def importing_allowed_module(allowed):
         if not allowed: return
-        f = getframe()
-        while f:
+        for f in frames():
             g = f.f_globals
             if spec_initializing(g.get('__spec__')) and module_allowed(g.get('__name__'), allowed): return True
-            f = f.f_back
 
     def env_denied(k):
         try: k = fsdecode(k).upper()
         except (OSError,TypeError,ValueError): return True
-        return k in _env_deny or k.startswith(_env_deny_prefix)
+        return k in env_names or k.startswith(env_prefixes)
 
-    def call_chain(event=None, args=(), extra=None):
-        if event=='fastaudit.call' and len(args)>2: return args[2]
-        fs = []
-        f = getframe()
-        while f:
-            nm = frame_name(f)
-            if not nm.startswith('fastaudit.'): fs.append(nm)
-            f = f.f_back
+    def call_chain(extra=None):
+        fs = [nm for f in frames() if not (nm:=frame_name(f)).startswith('fastaudit.')]
         if extra: fs.insert(0, extra)
         return ' -> '.join(reversed(fs))
 
-    def err_args(event, args): return args[:2] if event=='fastaudit.call' and len(args)>2 else args
-
-    def err_msg(event, args): return f"Audit: {event} blocked in sandbox with args: {err_args(event, args)}\nCall chain: {call_chain(event, args)}"
-
-    def in_frame(mod, qual):
-        f = getframe()
-        while f:
-            if f.f_globals.get('__name__')==mod and f.f_code.co_qualname==qual: return True
-            f = f.f_back
-
     def asyncio_executor_thread(args):
         t = getattr(args[0], '__self__', None)
-        return getattr(t, 'name', '').startswith('asyncio_') and in_frame('asyncio.base_events', 'BaseEventLoop.run_in_executor')
+        if not getattr(t, 'name', '').startswith('asyncio_'): return False
+        return any(f.f_globals.get('__name__')=='asyncio.base_events' and f.f_code.co_qualname=='BaseEventLoop.run_in_executor' for f in frames())
 
     def cur_task():
         try: return id(asyncio.current_task())
@@ -284,13 +258,16 @@ def _new_state():
         if tid==get_ident() and task==cur_task(): return ''
         return f"\nAudit context entered in thread {tname!r} by: {chain}"
 
-    def deny(cfg, event, args, msg):
+    def deny(cfg, event, args, msg=None):
+        if msg is None:
+            if event=='fastaudit.call' and len(args)>2: shown,chain = args[:2],args[2]
+            else: shown,chain = args,call_chain()
+            msg = f"Audit: {event} blocked in sandbox with args: {shown}\nCall chain: {chain}"
         msg += origin_note()
-        if audit_hooks or cfg.before_deny:
+        if cfg.checks:
             frame,calls = external_frame(),get_active_calls()
-            for h in audit_hooks:
+            for h in cfg.checks:
                 if h(event, args, frame, msg, cfg.data, calls): return
-            if cfg.before_deny and cfg.before_deny(event, args, frame, msg, cfg.data, calls): return
         raise PermissionError(msg)
 
     def ok_path(cfg, p, parent=False):
@@ -300,39 +277,32 @@ def _new_state():
             if parent: p = dirname(p) or '.'
             rp = realpath(p or '.')
         except (OSError,TypeError,ValueError): return False
-        cur = realpath('.')
-        return any(rp==(cur if o=='.' else o) or rp.startswith((cur if o=='.' else o)+sep) for o in cfg.oks)
+        for root in cfg.oks:
+            if root=='.': root = realpath('.')
+            if rp==root or rp.startswith(root+sep): return True
+        return False
 
     def chk(cfg, event, args):
         if event in audit_allow or event.startswith(audit_allow_prefix): return
         if event in ('_thread.start_new_thread','_thread.start_joinable_thread') and asyncio_executor_thread(args): return
-        if event.startswith('audit_perms.'): return deny(cfg, event, args, err_msg(event, args))
+        if event.startswith('audit_perms.'): return deny(cfg, event, args)
         if importing_allowed_module(cfg.import_allow): return
-        if event in ('os.putenv','os.unsetenv'):
-            if env_denied(args[0]): return deny(cfg, event, args, err_msg(event, args))
-            return
-        if event not in audit_check: return deny(cfg, event, args, err_msg(event, args))
-        if event=='object.__setattr__':
-            if args[1] in ('__name__', '__qualname__', '__bases__', '__class__', '__defaults__', '__doc__','__module__'): return
-            return deny(cfg, event, args, err_msg(event, args))
-        ps = []
+        if event in ('os.putenv','os.unsetenv') and not env_denied(args[0]): return
+        if event=='object.__setattr__' and args[1] in ('__name__', '__qualname__', '__bases__', '__class__', '__defaults__', '__doc__','__module__'): return
         if event=='open':
             path,mode,flags = args
-            if isinstance(mode,str) and not set('wax+') & set(mode): return
+            if isinstance(mode,str) and write_modes.isdisjoint(mode): return
             if mode is None and not flags & write_flags: return
-            ps = [path]
-        elif event=='os.chdir':
-            if not ok_path(cfg, args[0]): return deny(cfg, event, args, f"{event} {args[0]!r} not in {cfg.oks}")
-            return
-        elif event=='os.truncate':
-            if isinstance(args[0],int): return
-            ps = [args[0]]
-        elif event in audit_1st: ps = [args[0]]
-        elif event in audit_dst: ps = [args[1]]
+            ps = (path,)
+        elif event=='os.truncate' and isinstance(args[0],int): return
+        elif event in audit_1st: ps = (args[0],)
+        elif event in audit_dst: ps = (args[1],)
         elif event in audit_both: ps = args[:2]
+        else: return deny(cfg, event, args)
         for p in ps:
             # NamedTemporaryFile audits open(<dir>,'w+') with the directory as the path, so also accept p itself
-            if not (ok_path(cfg, p, parent=True) or ok_path(cfg, p)): deny(cfg, event, args, f"{event} {p!r} not in {cfg.oks}")
+            if event!='os.chdir' and ok_path(cfg, p, parent=True): continue
+            if not ok_path(cfg, p): deny(cfg, event, args, f"{event} {p!r} not in {cfg.oks}")
 
     def hook(event, args):
         cfg = ctx.get()
@@ -343,21 +313,21 @@ def _new_state():
             raise
 
     def call_cb(code, off, fn, arg0):
-        if code is call_cb.__code__ or callee_is_python(fn): return mon.DISABLE
-        mod = func_mod(fn)
-        if is_stdlib_mod(mod) or is_safe_native_mod(mod): return mon.DISABLE
+        if code is call_cb.__code__: return mon.DISABLE
+        target = unwrap_call(fn)
+        if callee_is_python(target): return mon.DISABLE
+        mod = func_mod(target)
+        if not mod: return
+        if mod.partition('.')[0] in stdlib or module_allowed(mod, safe_native): return mon.DISABLE
         cfg = ctx.get()
         if cfg is None or not cfg.monitor_calls: return
-        caller,callee = frame_name(getframe(1)),func_name(fn, mod)
-        if not callee: return
-        if monitor_hooks or cfg.on_call:
+        name = getattr(target, '__qualname__', getattr(target, '__name__', None))
+        if not name: return
+        caller,callee = frame_name(getframe(1)),f'{mod}.{name}'
+        if cfg.monitors:
             calls = get_active_calls()
-            for h in monitor_hooks:
+            for h in cfg.monitors:
                 res = h(caller, callee, fn, code, off, cfg.data, calls)
-                if res is mon.DISABLE: return mon.DISABLE
-                if res is False: return
-            if cfg.on_call:
-                res = cfg.on_call(caller, callee, fn, code, off, cfg.data, calls)
                 if res is mon.DISABLE: return mon.DISABLE
                 if res is False: return
         try: audit('fastaudit.call', caller, callee, call_chain(extra=callee))
@@ -395,27 +365,26 @@ def _new_state():
         return dict(safe_native=safe_native, monitoring=mon is not None, tool_id=state['tool_id'], active=cfg is not None, monitor_on=state['on'],
             monitor_calls=None if cfg is None else cfg.monitor_calls, import_allow=import_allow if cfg is None else cfg.import_allow)
 
-    def mk_audit_(oks, before_deny=None, on_call=None, data=None, tool_id=3, monitor_calls=True, allow_imports=()):
-        audit('audit_perms.set_config', oks)
-        if on_call and not monitor_calls: raise RuntimeError('on_call requires monitor_calls=True')
-        if monitor_calls: install_call_monitor(tool_id)
+    def mk_audit_(cfg, tool_id):
+        audit('audit_perms.set_config', cfg.oks)
+        if cfg.monitors and not cfg.monitor_calls: raise RuntimeError('on_call requires monitor_calls=True')
+        if cfg.monitor_calls: install_call_monitor(tool_id)
+        oks = cfg.oks
         if oks is not None: oks = tuple('.' if o=='.' else realpath(os.path.expanduser(fsdecode(o))) for o in oks)
-        cfg = _AuditCfg(oks, before_deny, on_call, data, monitor_calls, add_mods(import_allow, allow_imports))
+        cfg = cfg._replace(oks=oks, checks=audit_hooks+cfg.checks, monitors=monitor_hooks+cfg.monitors,
+            import_allow=add_mods(import_allow, cfg.import_allow))
 
         @contextmanager
         def cm():
-            nonlocal cfg
-            old = ctx.get()
-            if old is not cfg: audit('audit_perms.set_config', cfg)
+            if ctx.get() is not cfg: audit('audit_perms.set_config', cfg)
             tok = ctx.set(cfg)
             otok = octx.set((get_ident(), cur_thread().name, cur_task(), call_chain()))
-            mc = cfg.monitor_calls
-            if mc: monitor_on()
+            if cfg.monitor_calls: monitor_on()
             try: yield
             finally:
                 octx.reset(otok)
                 ctx.reset(tok)
-                if mc: monitor_off()
+                if cfg.monitor_calls: monitor_off()
 
         def set_data(d):
             nonlocal cfg

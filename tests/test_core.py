@@ -6,7 +6,7 @@ from fastcore.foundation import working_directory
 from fastcore.test import expect_fail
 from fastaudit.core import active_calls,audit_state,mk_audit,track_call
 from functools import lru_cache,partial
-from importlib.metadata import EntryPoint,entry_points
+from importlib.metadata import EntryPoint, EntryPoints, entry_points
 
 
 @pytest.fixture(scope='session', autouse=True)
@@ -14,7 +14,7 @@ def _pin_entrypoints():
     "Pin entry points before the irreversible process-wide hook is installed."
     groups = dict(fastaudit_safe_native=('_regex','numpy','orjson','rpds','regex._regex'), fastaudit_import_allow=('entry_import_ok',),
         fastaudit_monitor_hook=('fastaudit.hooks:lxml_monitor',), fastaudit_audit_hook=('test_core:allow_test_audit_event',))
-    core.entry_points = lambda group: tuple(EntryPoint(v, v, group) for v in groups.get(group, ()))
+    core.entry_points = lambda: EntryPoints(EntryPoint(v,v,g) for g,vs in groups.items() for v in vs)
     yield
     core.entry_points = entry_points
 
