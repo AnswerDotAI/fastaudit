@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.2.12
+
+### Bug Fixes
+
+- Prevent removal or renaming of an allowed root when its parent is off limits ([#30](https://github.com/AnswerDotAI/fastaudit/pull/30)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.11
 
 ### New Features
