@@ -13,7 +13,7 @@ authors = [{ name = "Answer.AI" }]
 classifiers = [ "Programming Language :: Python :: 3", "Programming Language :: Python :: 3 :: Only", ]
 
 dependencies = [ "fastcore>=1.14.5", ]
-version = "0.2.12"
+version = "0.2.13"
 
 [project.optional-dependencies]
 dev = [ "pytest", "orjson", "numpy", "nbformat", "regex", "exhash>=0.4.15", "cython", "lxml", "fastship", "build", "twine", ]
