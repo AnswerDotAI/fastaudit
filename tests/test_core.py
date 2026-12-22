@@ -48,6 +48,7 @@ def test_filesystem_scope(tmp_path, monkeypatch):
         with expect_fail(PermissionError): inside.rename(outside)
         assert inside.read_text() == outside.read_text() == 'outside'
         inside.unlink()
+        with expect_fail(PermissionError): allowed.rmdir()
 
         # NamedTemporaryFile audits the directory itself; ordinary writes check its parent.
         with tempfile.NamedTemporaryFile(dir=allowed) as f: f.write(b'x')

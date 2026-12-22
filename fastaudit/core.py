@@ -300,9 +300,10 @@ def _new_state():
         elif event in audit_both: ps = args[:2]
         else: return deny(cfg, event, args)
         for p in ps:
-            # NamedTemporaryFile audits open(<dir>,'w+') with the directory as the path, so also accept p itself
-            if event!='os.chdir' and ok_path(cfg, p, parent=True): continue
-            if not ok_path(cfg, p): deny(cfg, event, args, f"{event} {p!r} not in {cfg.oks}")
+            if ok_path(cfg, p, parent=event!='os.chdir'): continue
+            # NamedTemporaryFile audits open(<dir>, 'w+') with the directory as the path.
+            if event=='open' and ok_path(cfg, p): continue
+            deny(cfg, event, args, f"{event} {p!r} not in {cfg.oks}")
 
     def hook(event, args):
         cfg = ctx.get()
