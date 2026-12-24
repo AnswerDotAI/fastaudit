@@ -341,12 +341,10 @@ def _new_state():
         if (old:=state['tool_id']) is not None:
             if old!=tool_id: raise RuntimeError(f'fastaudit already uses sys.monitoring tool id {old}')
             return
-        if (tool:=mon.get_tool(tool_id)) == 'fastaudit':
-            mon.set_events(tool_id, 0)
-            mon.register_callback(tool_id, mon.events.CALL, None)
-            mon.free_tool_id(tool_id)
-        elif tool: raise RuntimeError(f'sys.monitoring tool id {tool_id} is already used by {tool!r}')
-        mon.use_tool_id(tool_id, 'fastaudit')
+        tool = mon.get_tool(tool_id)
+        if tool is None: mon.use_tool_id(tool_id, 'fastaudit')
+        elif tool == 'fastaudit': mon.set_events(tool_id, 0)
+        else: raise RuntimeError(f'sys.monitoring tool id {tool_id} is already used by {tool!r}')
         mon.register_callback(tool_id, mon.events.CALL, call_cb)
         state['tool_id'] = tool_id
 
