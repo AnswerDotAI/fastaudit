@@ -8,6 +8,7 @@ from fastaudit.core import active_calls,audit_state,mk_audit,track_call
 from functools import lru_cache,partial
 from importlib.metadata import EntryPoint, EntryPoints, entry_points
 
+LAUNCH_EVENTS = ('subprocess.Popen', '_posixsubprocess.fork_exec', 'os.posix_spawn')
 
 @pytest.fixture(scope='session', autouse=True)
 def _pin_entrypoints():
@@ -112,14 +113,15 @@ def test_native_enforcement(tmp_path):
 def test_host_policy_transitions(tmp_path):
     def trusted_echo(): return echo()
     def before_deny(event, args, frame, msg, data, calls):
-        if event=='subprocess.Popen' and args[1][:1]==['echo']:
+        if event in LAUNCH_EVENTS and args[1][:1]==['echo']:
             while frame:
                 if frame.f_code in data: return True
                 frame = frame.f_back
-        return event=='fastaudit.ddl' and args==('ok',) or event=='os.putenv' and os.fsdecode(args[0])=='PATH'
+        return event.startswith('audit_perms.') or event=='fastaudit.ddl' and args==('ok',) or event=='os.putenv' and os.fsdecode(args[0])=='PATH'
     def on_call(caller, callee, fn, code, off, data, calls):
         if callee.startswith('exhash.'): return sys.monitoring.DISABLE
 
+    other = mk_audit([tmp_path], data='private-policy')
     audit = mk_audit([tmp_path], before_deny=before_deny, on_call=on_call, data=frozenset((trusted_echo.__code__,)))
     with audit():
         f = tmp_path/'exhash.txt'
@@ -137,6 +139,8 @@ def test_host_policy_transitions(tmp_path):
         with expect_fail(PermissionError): echo()
         with expect_fail(PermissionError): subprocess.run(['ls'])
         with expect_fail(PermissionError): audit.set_data(frozenset())
+        with pytest.raises(PermissionError, match='audit_perms.set_config') as err, other(): pass
+        assert 'private-policy' not in str(err.value)
     audit.set_data(frozenset())
     with audit():
         with expect_fail(PermissionError): trusted_echo()
@@ -199,7 +203,7 @@ def test_context_lifecycles(tmp_path):
             task = asyncio.create_task(inherited_context())
             return echo(msg.upper() if loud else msg),task
         def before_deny(event, args, frame, msg, data, calls):
-            return event=='subprocess.Popen' and any(c.qualname.endswith('trusted_echo') and c.args==('hi',) and c.kwargs=={'loud':True}
+            return event in LAUNCH_EVENTS and any(c.qualname.endswith('trusted_echo') and c.args==('hi',) and c.kwargs=={'loud':True}
                 for c in calls)
         unrestricted = asyncio.create_task(plain_echo())
         with mk_audit([tmp_path], before_deny=before_deny)():

@@ -58,7 +58,7 @@ For adversarial code, use a subprocess, container, VM, or OS-level policy.
 
 Auditing is opt-in per logical task. The audit hook and optional call monitor are registered globally. Permission checks run only while `audit_perms()` is active.
 
-A `ContextVar` stores the active audit state. A global boolean or counter would share that state with unrelated coroutines whenever an audited task awaited. Child tasks inherit the context at creation time. Nested contexts restore the previous state through tokens. Audit state therefore follows the task's execution, independently of scheduling order. Threads are restricted because their context variables are not maintained automatically.
+A single `ContextVar` stores the active configuration and where the guard was entered. Unrelated coroutines keep their own state across `await` calls. Child tasks inherit the context at creation time. Exiting a scope restores the previous state. Threads are restricted because they don't necessarily inherit the current context.
 
 Entering `audit_perms()` records the thread id, thread name, current asyncio task, and call chain. If an operation is denied in another thread or task, its error message identifies where the context was entered. This covers inherited or leaked copies of the context. A denial on the same stack omits the extra note because its call chain already identifies the origin.
 
@@ -70,6 +70,7 @@ The hook does not depend on mutable globals that generated code could clear or r
 
 The policy classifies audit events into these groups:
 
+- guard configuration events (`audit_perms.*`), always denied while a guard is active
 - events explicitly allowed
 - events where the first path argument is checked
 - events where the destination path is checked
@@ -137,7 +138,7 @@ mypkg = "mypkg"
 
 Entries are module prefixes. For example, `mypkg` includes `mypkg.submodule`. Reading the metadata does not import these modules.
 
-During an audit context, fastaudit checks the stack for a frame belonging to an allowed module. If that module's `__spec__` is initializing, events from the import are permitted. Hosts can also set `allow_imports=('mypkg',)` in `mk_audit()` or call `audit_perms.add_imports('mypkg')` outside the sandbox.
+During an audit context, fastaudit checks the stack for a frame belonging to an allowed module. While that module's `__spec__` is initializing, ordinary checks are suspended. Guard configuration remains protected. Hosts can supply `allow_imports=('mypkg',)` to `mk_audit()` or extend an existing guard's list outside the audit scope.
 
 ### get/set attr hooks
 
@@ -157,7 +158,7 @@ The complete list is in CPython's [`Objects/typeobject.c`](https://github.com/py
 
 Some user-provided tools need permissions that ordinary generated code should not have. For instance, a search tool may need to call `rg`, or a helper may need to spawn a tightly controlled subprocess.
 
-The host defines which tools to trust through `before_deny`. fastaudit calls it before raising `PermissionError` for an operation it would otherwise block:
+Use `before_deny` to grant exceptions to ordinary checks. Fastaudit calls it before raising `PermissionError` for an operation it would otherwise block:
 
 ```python
 before_deny(event, args, frame, msg, data, calls)
@@ -174,7 +175,7 @@ The callback arguments are:
 
 A truthy return value allows the operation. A falsey value denies it. Exceptions from the callback propagate.
 
-Events outside fastaudit's explicit allow and path-check lists also go through `before_deny`. Libraries can define their own audit events without depending on fastaudit. The host decides which events to allow.
+Libraries can define their own audit events without depending on fastaudit. The host decides which to allow. The `audit_perms.` prefix is reserved for guard configuration.
 
 Allowed event entries ending in `.` match prefixes. For example, `http.client.` permits `http.client.connect` and `http.client.send`.
 
@@ -188,41 +189,38 @@ Its arguments identify the caller, callee, function object, code object, and byt
 
 Return `False` to suppress the audit event for this call. Return `sys.monitoring.DISABLE` to disable the monitored call site. Exceptions from the callback propagate.
 
-The audit context stores the optional `data` argument and passes it to both callbacks. Build mutable policy state outside the sandbox and pass a frozen snapshot to `mk_audit`. Update the snapshot with `audit_perms.set_data(...)`.
+You can re-enter the same configuration. Inside a guard, creating another guard, entering a different configuration, calling `set_data` or calling `add_imports` raises `PermissionError`. Neither `before_deny` nor a packaged audit callback can grant an exception.
 
-Creating or entering an audit context raises an internal audit event. Calling `set_data` also raises one. These operations are denied while `audit_perms()` is active.
+After an `await`, the tool that started an operation may no longer appear on the stack. `track_call` records the original coroutine function and its arguments for the duration of each call. It leaves synchronous functions unchanged.
 
-An async tool's stack may no longer contain the trusted function that started its work. `track_call` records wrapped coroutine calls in a `ContextVar`. It stores the function, args, kwargs, module, qualname, and full name. Non-coroutine functions are returned unchanged:
+One subprocess launch can produce several audit events. On POSIX, CPython can report the low-level launch after `subprocess.Popen`. Authorize each event separately. This example grants the exception only while a tool in the host's trusted set is running:
 
 ```python
-@track_call
-async def trusted_tool(q): ...
-
 def before_deny(event, args, frame, msg, data, calls):
-    return event=='subprocess.Popen' and any(c.name=='pkg.trusted_tool' for c in calls)
+    return event in ('subprocess.Popen', '_posixsubprocess.fork_exec', 'os.posix_spawn') and any(c.fn in data for c in calls)
 ```
 
-Finished calls are marked inactive. A child task's copied context cannot retain permissions from a wrapped call that has returned.
+When a wrapped call returns, it expires even in a child task that inherited it. For an independent stack, create a `CallTracker`. Use `with tracker.track(fn, args, kwargs):` for a manual scope or `tracker.wrap(fn)` for a coroutine. Read that stack with `tracker.active()`. The callbacks' `calls` argument contains only the default stack.
 
 `audit_state()` returns a debug snapshot with `safe_native`, `import_allow`, `monitoring`, `tool_id`, `active`, `monitor_on`, and `monitor_calls`. The `monitor_on` field counts active monitoring contexts.
 
 `mk_audit()` uses `sys.monitoring` tool id `3` by default when call monitoring is enabled. Pass `tool_id=...` if the host already uses that id.
 
-## API sketch
+## Set policy outside the guard
+
+Keep the guard and its configuration out of the namespace you pass to generated code. Use absolute roots for fixed locations. Pass immutable policy values, and have callbacks consult `data` rather than a live global registry. For example, a host with an async cell runner can let a trusted search tool run a subprocess:
 
 ```python
-audit_perms = mk_audit(['/tmp', os.getcwd()], before_deny=allow_trusted_tool, data=frozenset(allowed))
+guard = mk_audit([workspace.resolve()], before_deny=before_deny, data=frozenset([search]))
+tools = {'search': track_call(search)}
+with guard():
+    await run_cell(code, tools)
 
-with audit_perms():
-    exec(code, restricted_globals)
-
-audit_perms.set_data(frozenset(new_allowed))
-audit_perms.add_imports('trusted_pkg')
-
-audit_state()
-
-audit_perms = mk_audit(['/tmp'], allow_imports=('trusted_pkg',), monitor_calls=False)  # audit hooks only
+guard.set_data(frozenset())        # Withdraw the exception for subsequent runs
+guard.add_imports('trusted_pkg')   # Allow initialization of this package and its submodules
 ```
+
+Each entry captures the current configuration. Changing the guard in another task affects later entries, not the running one. Fastaudit passes `data` by reference. A frozen collection of mutable objects won't protect their contents. To revoke an import exception, create a fresh guard with the desired prefixes.
 
 ## Implementation notes
 

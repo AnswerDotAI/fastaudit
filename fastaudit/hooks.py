@@ -16,7 +16,7 @@ def lxml_monitor(
     fn,          # Callable object being invoked
     code,        # Caller code object
     off: int,    # Bytecode instruction offset
-    data,        # Host policy data attached via `mk_audit(data=...)` or `.set_data()`
+    data,        # Policy data as of guard entry, set by `mk_audit` or `set_data`
     calls: tuple,# Active `TrackedCall` entries from `active_calls()`
 ):               # `sys.monitoring.DISABLE` for read-only `lxml` C methods, else `None`
     "Disable `sys.monitoring` call auditing on read-only `lxml` C methods while keeping file-writing methods audited."
