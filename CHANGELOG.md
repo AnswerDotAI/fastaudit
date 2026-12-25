@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.2.13
+
+### Bug Fixes
+
+- Prevent audit callbacks from allowing guard changes during execution ([#31](https://github.com/AnswerDotAI/fastaudit/pull/31)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.12
 
 ### Bug Fixes
