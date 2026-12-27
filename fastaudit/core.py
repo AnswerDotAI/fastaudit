@@ -299,6 +299,8 @@ def _native_callback(ctx, safe_native, frame_name, call_chain, module_allowed):
         return hasattr(getattr(type(fn), '__call__', None), '__code__')
 
     def call_cb(code, off, fn, arg0):
+        # DISABLE applies to the site, not the callee. We can miss a change of target until
+        # restart_events(), but monitoring every call can slow ordinary Python by orders of magnitude.
         if code is call_cb.__code__: return mon.DISABLE
         target = unwrap_call(fn)
         if callee_is_python(target): return mon.DISABLE
