@@ -1,5 +1,12 @@
 <!-- do not remove -->
 
+## 0.2.14
+
+### Breaking Changes
+
+- Report the module and qualified name separately for native calls ([#32](https://github.com/AnswerDotAI/fastaudit/pull/32)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.13
 
 ### Bug Fixes
