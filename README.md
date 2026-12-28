@@ -138,7 +138,7 @@ mypkg = "mypkg"
 
 Entries are module prefixes. For example, `mypkg` includes `mypkg.submodule`. Reading the metadata does not import these modules.
 
-During an audit context, fastaudit checks the stack for a frame belonging to an allowed module. While that module's `__spec__` is initializing, ordinary checks are suspended. Guard configuration remains protected. Hosts can supply `allow_imports=('mypkg',)` to `mk_audit()` or extend an existing guard's list outside the audit scope.
+Before denying an ordinary event, fastaudit checks the stack for a frame in an allowed module. If that module's `__spec__` is initializing, it allows the event without calling `before_deny`. Guard configuration remains protected. Hosts can supply `allow_imports=('mypkg',)` to `mk_audit()` or extend an existing guard's list outside the audit scope.
 
 ### get/set attr hooks
 
@@ -167,7 +167,7 @@ before_deny(event, args, frame, msg, data, calls)
 The callback arguments are:
 
 - `event`: the audit event name.
-- `args`: the audit arguments.
+- `args`: the audit arguments. For `fastaudit.call`, these are `(caller, module, qualname, chain)`. The `on_call` callback receives the dotted callee name instead.
 - `frame`: the first stack frame outside fastaudit.
 - `msg`: the error message.
 - `data`: the current host data.

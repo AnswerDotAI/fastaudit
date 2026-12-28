@@ -156,7 +156,7 @@ def active_calls() -> tuple[TrackedCall, ...]: # Currently active `TrackedCall` 
     """
     return _default_call_tracker.active()
 
-def _diagnostics(ctx, frames, frame_name):
+def _diagnostics(ctx, frames, frame_name, module_allowed):
     get_ident,cur_thread,get_active_calls,current_task = threading.get_ident,threading.current_thread,active_calls,asyncio.current_task
 
     def external_frame(): return next((f for f in frames() if not frame_name(f).startswith('fastaudit.')), None)
@@ -177,9 +177,22 @@ def _diagnostics(ctx, frames, frame_name):
         if tid==get_ident() and task==task_id(): return ''
         return f"\nAudit context entered in thread {tname!r} by: {chain}"
 
+    def spec_initializing(spec):
+        try: return object.__getattribute__(spec, '__dict__').get('_initializing', False)
+        except (AttributeError,TypeError): return False
+
+    def importing_allowed_module(allowed):
+        if not allowed: return
+        for f in frames():
+            g = f.f_globals
+            if spec_initializing(g.get('__spec__')) and module_allowed(g.get('__name__'), allowed): return True
+
     def deny(cfg, event, args, msg=None):
+        if cfg is not None and importing_allowed_module(cfg.import_allow): return
         if msg is None:
-            if event=='fastaudit.call' and len(args)>2: shown,chain = args[:2],args[2]
+            if event=='fastaudit.call':
+                caller,mod,name,chain = args
+                shown = caller,f'{mod}.{name}'
             else: shown,chain = args,call_chain()
             msg = f"Audit: {event} blocked in sandbox with args: {shown}\nCall chain: {chain}"
         msg += origin_note()
@@ -191,7 +204,7 @@ def _diagnostics(ctx, frames, frame_name):
 
     return origin,call_chain,deny
 
-def _event_hook(ctx, frames, deny, module_allowed):
+def _event_hook(ctx, frames, deny):
     realpath,dirname,fsdecode,sep = os.path.realpath,os.path.dirname,os.fsdecode,os.sep
     write_flags = os.O_WRONLY|os.O_RDWR|os.O_CREAT|os.O_TRUNC|os.O_APPEND
     write_modes = frozenset('wax+')
@@ -199,16 +212,6 @@ def _event_hook(ctx, frames, deny, module_allowed):
     audit_1st,audit_dst,audit_both = map(frozenset, (_audit_1st,_audit_dst,_audit_both))
     audit_allow = frozenset(o for o in _audit_allow if not o.endswith('.'))
     audit_allow_prefix = tuple(o for o in _audit_allow if o.endswith('.'))
-
-    def spec_initializing(spec):
-        try: return object.__getattribute__(spec, '__dict__').get('_initializing', False)
-        except (AttributeError,TypeError): return False
-
-    def importing_allowed_module(allowed):
-        if not allowed: return
-        for f in frames():
-            g = f.f_globals
-            if spec_initializing(g.get('__spec__')) and module_allowed(g.get('__name__'), allowed): return True
 
     def env_denied(k):
         try: k = fsdecode(k).upper()
@@ -236,7 +239,6 @@ def _event_hook(ctx, frames, deny, module_allowed):
         if event.startswith('audit_perms.'): return deny(None, event, ())
         if event in audit_allow or event.startswith(audit_allow_prefix): return
         if event in ('_thread.start_new_thread','_thread.start_joinable_thread') and asyncio_executor_thread(args): return
-        if importing_allowed_module(cfg.import_allow): return
         if event in ('os.putenv','os.unsetenv') and not env_denied(args[0]): return
         if event=='object.__setattr__' and args[1] in ('__name__', '__qualname__', '__bases__', '__class__', '__defaults__', '__doc__','__module__'): return
         if event=='open':
@@ -318,7 +320,7 @@ def _native_callback(ctx, safe_native, frame_name, call_chain, module_allowed):
                 res = h(caller, callee, fn, code, off, cfg.data, calls)
                 if res is mon.DISABLE: return mon.DISABLE
                 if res is False: return
-        try: audit('fastaudit.call', caller, callee, call_chain(extra=callee))
+        try: audit('fastaudit.call', caller, mod, name, call_chain(extra=callee))
         except PermissionError as e:
             e.__traceback__ = None
             raise
@@ -371,7 +373,7 @@ def _new_state():
     def module_allowed(mod, allowed): return bool(mod) and any(mod==p or mod.startswith(p+'.') for p in allowed)
     def frames(): return (frame for frame,_ in walk_stack(getframe(1)))
 
-    origin,call_chain,deny = _diagnostics(ctx, frames, frame_name)
+    origin,call_chain,deny = _diagnostics(ctx, frames, frame_name, module_allowed)
 
     eps = entry_points()
     safe_native = add_mods((), (e.value for e in eps.select(group='fastaudit_safe_native')))
@@ -421,7 +423,7 @@ def _new_state():
         return cm
 
     mk_audit_.audit_state = audit_state_
-    sys.addaudithook(_event_hook(ctx, frames, deny, module_allowed))
+    sys.addaudithook(_event_hook(ctx, frames, deny))
     return mk_audit_
 
 
