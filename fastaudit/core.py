@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from functools import wraps
 from importlib.metadata import entry_points
 
-_audit_1st = {'os.chdir', 'os.truncate', 'os.chmod', 'os.chown', 'os.chflags', 'os.mkdir', 'os.remove', 'os.removexattr', 'os.rmdir', 'os.setxattr',
+_audit_1st = {'os.truncate', 'os.chmod', 'os.chown', 'os.chflags', 'os.mkdir', 'os.remove', 'os.removexattr', 'os.rmdir', 'os.setxattr',
     'shutil.chown', 'shutil.make_archive', 'shutil.rmtree', 'sqlite3.connect', 'tempfile.mkdtemp', 'tempfile.mkstemp'}
 _audit_dst = {'shutil.copyfile', 'shutil.copymode', 'shutil.copystat', 'shutil.copytree', 'sqlite3.load_extension'}
 _audit_both = {'os.link', 'os.rename', 'os.symlink', 'shutil.move', 'shutil.unpack_archive'}
@@ -209,7 +209,8 @@ def _event_hook(ctx, frames, deny):
     write_flags = os.O_WRONLY|os.O_RDWR|os.O_CREAT|os.O_TRUNC|os.O_APPEND
     write_modes = frozenset('wax+')
     env_names,env_prefixes = frozenset(_env_deny),_env_deny_prefix
-    audit_1st,audit_dst,audit_both = map(frozenset, (_audit_1st,_audit_dst,_audit_both))
+    mutation_args = types.MappingProxyType(
+        dict.fromkeys(_audit_1st, (0,)) | dict.fromkeys(_audit_dst, (1,)) | dict.fromkeys(_audit_both, (0,1)))
     audit_allow = frozenset(o for o in _audit_allow if not o.endswith('.'))
     audit_allow_prefix = tuple(o for o in _audit_allow if o.endswith('.'))
 
@@ -235,27 +236,30 @@ def _event_hook(ctx, frames, deny):
             if rp==root or rp.startswith(root+sep): return True
         return False
 
+    def check_path(cfg, event, args, i=0, parent=False):
+        p = args[i]
+        if not ok_path(cfg, p, parent): deny(cfg, event, args, f"{event} {p!r} not in {cfg.oks}")
+
+    def check_open(cfg, args):
+        path,mode,flags = args
+        if isinstance(mode,str) and write_modes.isdisjoint(mode): return
+        if mode is None and not flags & write_flags: return
+        # NamedTemporaryFile audits open(<dir>, 'w+') with the directory as the path.
+        if not ok_path(cfg, path, parent=True): check_path(cfg, 'open', args)
+
     def chk(cfg, event, args):
         if event.startswith('audit_perms.'): return deny(None, event, ())
         if event in audit_allow or event.startswith(audit_allow_prefix): return
+        if event=='open': return check_open(cfg, args)
+        if event=='os.chdir': return check_path(cfg, event, args)
+        if event=='os.truncate' and isinstance(args[0],int): return
+        if indices := mutation_args.get(event):
+            for i in indices: check_path(cfg, event, args, i, parent=True)
+            return
         if event in ('_thread.start_new_thread','_thread.start_joinable_thread') and asyncio_executor_thread(args): return
         if event in ('os.putenv','os.unsetenv') and not env_denied(args[0]): return
         if event=='object.__setattr__' and args[1] in ('__name__', '__qualname__', '__bases__', '__class__', '__defaults__', '__doc__','__module__'): return
-        if event=='open':
-            path,mode,flags = args
-            if isinstance(mode,str) and write_modes.isdisjoint(mode): return
-            if mode is None and not flags & write_flags: return
-            ps = (path,)
-        elif event=='os.truncate' and isinstance(args[0],int): return
-        elif event in audit_1st: ps = (args[0],)
-        elif event in audit_dst: ps = (args[1],)
-        elif event in audit_both: ps = args[:2]
-        else: return deny(cfg, event, args)
-        for p in ps:
-            if ok_path(cfg, p, parent=event!='os.chdir'): continue
-            # NamedTemporaryFile audits open(<dir>, 'w+') with the directory as the path.
-            if event=='open' and ok_path(cfg, p): continue
-            deny(cfg, event, args, f"{event} {p!r} not in {cfg.oks}")
+        deny(cfg, event, args)
 
     def hook(event, args):
         cfg,_ = ctx.get()
